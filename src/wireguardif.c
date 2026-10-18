@@ -112,6 +112,8 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
 	uint32_t now;
 	struct wireguard_keypair *keypair = &peer->curr_keypair;
 
+	LWIP_UNUSED_ARG(ipaddr);
+
 	// Note: We may not be able to use the current keypair if we haven't received data, may need to resort to using previous keypair
 	if (keypair->valid && (!keypair->initiator) && (keypair->last_rx == 0)) {
 		keypair = &peer->prev_keypair;
@@ -563,6 +565,7 @@ static bool wireguardif_check_response_message(struct wireguard_device *device, 
 void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
 	LWIP_ASSERT("wireguardif_network_rx: invalid arg", arg != NULL);
 	LWIP_ASSERT("wireguardif_network_rx: invalid pbuf", p != NULL);
+	LWIP_UNUSED_ARG(pcb);
 	// We have received a packet from the base_netif to our UDP port - process this as a possible Wireguard packet
 	struct wireguard_device *device = (struct wireguard_device *)arg;
 	struct wireguard_peer *peer;
