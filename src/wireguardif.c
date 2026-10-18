@@ -1090,6 +1090,8 @@ err_t wireguardif_init(struct netif *netif) {
 		result = ERR_ARG;
 	}
 fail:
+	// Wipe the decoded private key - a copy is kept in the device structure
+	crypto_zero(private_key, sizeof(private_key));
 	return result;
 }
 
