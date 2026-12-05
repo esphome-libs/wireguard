@@ -349,11 +349,17 @@ esp_err_t esp_wireguard_disconnect(wireguard_ctx_t *ctx)
 {
     esp_err_t err;
     err_t lwip_err;
+    int tunnel_is_default;
 
     if (!ctx) {
         err = ESP_ERR_INVALID_ARG;
         goto fail;
     }
+
+    // Hand the default route back only if the tunnel holds it. Otherwise it
+    // belongs to whoever set it since the connect, for example a failover to
+    // another interface, and restoring the old one would undo that switch.
+    tunnel_is_default = (netif_default == ctx->netif);
 
     // Clear the IP address to gracefully disconnect any clients while the
     // peers are still valid
@@ -373,7 +379,9 @@ esp_err_t esp_wireguard_disconnect(wireguard_ctx_t *ctx)
     wireguardif_shutdown(ctx->netif);
     netif_remove(ctx->netif);
     wireguardif_fini(ctx->netif);
-    netif_set_default(ctx->netif_default);
+    if (tunnel_is_default) {
+        netif_set_default(ctx->netif_default);
+    }
     ctx->netif = NULL;
 
     err = ESP_OK;
