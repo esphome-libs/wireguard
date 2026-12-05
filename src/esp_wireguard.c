@@ -33,6 +33,7 @@
 #include "esp_wireguard.h"
 
 #include <assert.h>
+#include <stdbool.h>
 #include <string.h>
 #include <inttypes.h>
 #include <time.h>
@@ -42,6 +43,18 @@
 #include "lwip/netdb.h"
 #include "lwip/dns.h"
 #include "lwip/err.h"
+#include "lwip/sys.h"
+#if !NO_SYS
+#include "lwip/tcpip.h"
+#include "lwip/priv/tcpip_priv.h"
+#endif
+#if defined(ESP_PLATFORM) && !defined(ESP8266) && !defined(LIBRETINY)
+#include "esp_idf_version.h"
+#if ESP_IDF_VERSION_MAJOR >= 5
+// sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER) is an ESP-IDF addition to lwIP
+#define WG_CORE_HOLDER_QUERY 1
+#endif
+#endif
 #include "esp_wireguard_err.h"
 #include "esp_wireguard_log.h"
 #include "mbedtls/base64.h"
@@ -431,6 +444,85 @@ esp_err_t esp_wireguard_latest_handshake(const wireguard_ctx_t *ctx, time_t *res
     *result = wireguardif_latest_handshake(ctx->netif, wireguard_peer_index);
     err = (*result > 0) ? ESP_OK : ESP_FAIL;
 
+fail:
+    return err;
+}
+
+// Runs in the lwIP core context, where ctx->netif cannot change under it.
+static err_t send_keepalive_in_core(const wireguard_ctx_t *ctx, bool *disconnected)
+{
+    *disconnected = (ctx->netif == NULL);
+    if (*disconnected) {
+        return ERR_CONN;
+    }
+    return wireguardif_send_keepalive_now(ctx->netif, wireguard_peer_index);
+}
+
+#if !NO_SYS
+struct send_keepalive_call {
+    struct tcpip_api_call_data call;  // first, so the lwIP callback can cast back
+    const wireguard_ctx_t *ctx;
+    bool *disconnected;
+};
+
+static err_t send_keepalive_api_call(struct tcpip_api_call_data *call)
+{
+    struct send_keepalive_call *msg = (struct send_keepalive_call *)call;
+    return send_keepalive_in_core(msg->ctx, msg->disconnected);
+}
+
+// Encrypting bumps the session's nonce counter, so the keepalive must not run
+// alongside the tcpip thread. Unlike the other calls this one is made on a
+// network event from any task, so it brings its own serialisation rather than
+// relying on the caller: run directly where lwIP may already be used (on
+// ESP-IDF the core lock holder or the tcpip thread can be told apart), else
+// through tcpip_api_call(), which takes the core lock or, without core
+// locking, runs the call in the tcpip thread and waits for it.
+static err_t send_keepalive_serialised(const wireguard_ctx_t *ctx, bool *disconnected)
+{
+    struct send_keepalive_call msg;
+
+#ifdef WG_CORE_HOLDER_QUERY
+    if (sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER)) {
+        return send_keepalive_in_core(ctx, disconnected);
+    }
+#endif
+    memset(&msg, 0, sizeof(msg));
+    msg.ctx = ctx;
+    msg.disconnected = disconnected;
+    return tcpip_api_call(send_keepalive_api_call, &msg.call);
+}
+#else
+// Without an OS lwIP runs in the caller's context.
+static err_t send_keepalive_serialised(const wireguard_ctx_t *ctx, bool *disconnected)
+{
+    return send_keepalive_in_core(ctx, disconnected);
+}
+#endif // !NO_SYS
+
+esp_err_t esp_wireguard_send_keepalive(const wireguard_ctx_t *ctx)
+{
+    esp_err_t err;
+    err_t lwip_err;
+    // Stays false if the call never ran, so a failure to reach the tcpip thread reads as ESP_FAIL
+    bool disconnected = false;
+
+    if (!ctx) {
+        err = ESP_ERR_INVALID_ARG;
+        goto fail;
+    }
+
+    lwip_err = send_keepalive_serialised(ctx, &disconnected);
+    if (disconnected) {
+        err = ESP_ERR_INVALID_STATE;
+        goto fail;
+    }
+    if (lwip_err != ERR_OK) {
+        ESP_LOGD(TAG, "wireguardif_send_keepalive_now: %i", lwip_err);
+        err = ESP_FAIL;
+        goto fail;
+    }
+    err = ESP_OK;
 fail:
     return err;
 }

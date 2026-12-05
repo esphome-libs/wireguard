@@ -139,6 +139,12 @@ void wireguardif_fini(struct netif *netif);
 // Is the given peer "up"? A peer is up if it has a valid session key it can communicate with
 err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *current_ip, u16_t *current_port);
 
+// Send a keep-alive to the given peer right away over its current session, so the peer learns a new source address
+// (for example after the default route moved to another interface) without waiting for the keep-alive interval
+// Returns ERR_CONN if there is no usable session; the periodic timer then runs the normal handshake
+// Like every function here it must run in the lwIP core context (tcpip thread or core lock held)
+err_t wireguardif_send_keepalive_now(struct netif *netif, u8_t peer_index);
+
 // Get timestamp of latest handshake (with seconds resolution)
 // Return 0 if no handshake already done or in case of errors
 time_t wireguardif_latest_handshake(struct netif *netif, u8_t peer_index);

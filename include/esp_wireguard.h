@@ -173,6 +173,34 @@ esp_err_t esp_wireguard_peer_is_up(const wireguard_ctx_t *ctx);
 esp_err_t esp_wireguard_latest_handshake(const wireguard_ctx_t *ctx, time_t *result);
 
 /**
+ * @brief Send a keepalive to the peer right away over the current session
+ *
+ * The peer updates its endpoint from any authenticated packet, so after the
+ * outgoing interface changed (for example when the default route moved to
+ * another uplink) one keepalive lets it reach the new source address without
+ * waiting for the persistent keepalive interval or a new handshake.
+ *
+ * The call serialises itself with the lwIP core, so the caller needs no lock:
+ * - ESP-IDF 5 and later (also under Arduino), with or without
+ *   CONFIG_LWIP_TCPIP_CORE_LOCKING: callable from any task, including the
+ *   tcpip thread and a task that already holds the core lock.
+ * - Other lwIP ports with an OS (for example LibreTiny, older ESP-IDF):
+ *   callable from any task except the tcpip thread and a task holding the
+ *   core lock, the same rule as for lwIP's netifapi calls.
+ * - lwIP without an OS (NO_SYS, for example ESP8266 Arduino): callable from
+ *   the main loop, not from an interrupt.
+ *
+ * @param ctx Context of WireGuard
+ * @return
+ *      - ESP_OK if the keepalive was sent
+ *      - ESP_FAIL if there is no usable session (the normal handshake runs
+ *        instead) or the keepalive could not be sent
+ *      - ESP_ERR_INVALID_ARG if ctx is NULL
+ *      - ESP_ERR_INVALID_STATE if not connected
+ */
+esp_err_t esp_wireguard_send_keepalive(const wireguard_ctx_t *ctx);
+
+/**
  * @brief Add new allowed IP/mask to the list of allowed ip/mask
  * @param ctx Context of WireGuard
  * @param allowed_ip The new IP to be allowed through tunnel

@@ -298,9 +298,9 @@ static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_a
 	}
 }
 
-static void wireguardif_send_keepalive(struct wireguard_device *device, struct wireguard_peer *peer) {
+static err_t wireguardif_send_keepalive(struct wireguard_device *device, struct wireguard_peer *peer) {
 	// Send a NULL packet as a keep-alive
-	wireguardif_output_to_peer(device->netif, NULL, NULL, peer);
+	return wireguardif_output_to_peer(device->netif, NULL, NULL, peer);
 }
 
 static void wireguardif_process_response_message(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *response, const ip_addr_t *addr, u16_t port) {
@@ -814,6 +814,17 @@ err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *cu
 		if (current_port) {
 			*current_port = peer->port;
 		}
+	}
+	return result;
+}
+
+err_t wireguardif_send_keepalive_now(struct netif *netif, u8_t peer_index) {
+	struct wireguard_peer *peer;
+	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
+	if (result == ERR_OK) {
+		// Any valid session will do, whether or not the peer is marked active; without one
+		// this fails with ERR_CONN and the timer's handshake path takes over
+		result = wireguardif_send_keepalive((struct wireguard_device *)netif->state, peer);
 	}
 	return result;
 }
