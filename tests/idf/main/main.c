@@ -45,6 +45,7 @@ void app_main(void)
     (void) esp_wireguard_peer_is_up(&s_ctx);
     (void) esp_wireguardif_peer_is_up(&s_ctx);
     (void) esp_wireguard_latest_handshake(&s_ctx, &handshake);
+    (void) esp_wireguard_send_keepalive(&s_ctx);
     (void) esp_wireguard_add_allowed_ip(&s_ctx, "192.168.1.0", "255.255.255.0");
     (void) esp_wireguard_restore_default(&s_ctx);
     (void) esp_wireguard_disconnect(&s_ctx);
