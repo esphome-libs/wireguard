@@ -50,8 +50,8 @@
 #include "esp_wireguard_err.h"
 
 #if (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
-#include <sys/socket.h>
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #endif  // (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
 
 #include "wireguard.h"
@@ -89,15 +89,106 @@ static bool wireguardif_can_send_initiation(struct wireguard_peer *peer) {
 	return ((peer->last_initiation_tx == 0) || (wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)));
 }
 
+#ifndef NETIF_FOREACH
+// lwIP before 2.1 has no NETIF_FOREACH
+#define NETIF_FOREACH(netif) for ((netif) = netif_list; (netif) != NULL; (netif) = (netif)->next)
+#endif
+
+// Whether netif can carry the encrypted traffic towards ipaddr as an uplink.
+// An interface that only serves its own subnet, such as a soft access point
+// running next to the station, would swallow the packets, and one without a
+// source address of a fitting scope cannot reach the endpoint at all. So the
+// ESP-IDF access point found at init is passed over, as is an IPv4 interface
+// that is its own gateway (how an access point is set up) or that has no
+// gateway while the endpoint lies outside its subnet, and an IPv6 interface
+// whose best source address for the endpoint is loopback or, for an endpoint
+// beyond the link, link-local.
+static bool wireguardif_is_uplink(struct wireguard_device *device, struct netif *netif, const ip_addr_t *ipaddr) {
+	if ((netif == device->netif) || !netif_is_up(netif) || !netif_is_link_up(netif)) {
+		return false;
+	}
+#if (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
+	if (netif == device->ap_netif) {
+		return false;
+	}
+#endif  // (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
+#if LWIP_IPV4
+	if (IP_IS_V4(ipaddr)) {
+		const ip4_addr_t *addr = netif_ip4_addr(netif);
+		const ip4_addr_t *gw = netif_ip4_gw(netif);
+		if (ip4_addr_isany(addr) || ip4_addr_isloopback(addr) || ip4_addr_cmp(gw, addr)) {
+			return false;
+		}
+		// An endpoint on the interface's own subnet is reached without a gateway
+		if (ip4_addr_netcmp(ip_2_ip4(ipaddr), addr, netif_ip4_netmask(netif))) {
+			return true;
+		}
+		return !ip4_addr_isany(gw);
+	}
+#endif /* LWIP_IPV4 */
+#if LWIP_IPV6
+	if (IP_IS_V6(ipaddr)) {
+		const ip_addr_t *src = ip6_select_source_address(netif, ip_2_ip6(ipaddr));
+		if ((src == NULL) || ip6_addr_isloopback(ip_2_ip6(src))) {
+			return false;
+		}
+		return ip6_addr_islinklocal(ip_2_ip6(ipaddr)) || !ip6_addr_islinklocal(ip_2_ip6(src));
+	}
+#endif /* LWIP_IPV6 */
+	return false;
+}
+
+// Pick the interface for the encrypted UDP packets on every send, so the tunnel
+// moves with the default route when it changes to another interface (for
+// example a failover between Wi-Fi and a cellular modem) without a restart.
+// Plain lwIP routing is not enough: when the WireGuard netif is the default or
+// its subnet covers the endpoint, lwIP routes the encrypted packet back into
+// the tunnel itself, or finds no route at all while the tunnel's link is down
+// (before the first handshake and after the keys expired); and when the
+// endpoint falls inside the soft access point's subnet, it routes the packet
+// to the access point clients. So the routed interface is used only if it
+// can serve as an uplink, else the default interface if it can, else the
+// first other interface that can.
+static struct netif *wireguardif_underlying_netif(struct wireguard_device *device, const ip_addr_t *ipaddr) {
+	struct netif *netif;
+
+	if (device->underlying_netif) {
+		return device->underlying_netif;
+	}
+
+	netif = ip_route(&device->udp_pcb->local_ip, ipaddr);
+	if ((netif != NULL) && wireguardif_is_uplink(device, netif, ipaddr)) {
+		return netif;
+	}
+	if ((netif_default != NULL) && wireguardif_is_uplink(device, netif_default, ipaddr)) {
+		return netif_default;
+	}
+
+	NETIF_FOREACH(netif) {
+		if (wireguardif_is_uplink(device, netif, ipaddr)) {
+			return netif;
+		}
+	}
+	return NULL;
+}
+
+static err_t wireguardif_udp_output(struct wireguard_device *device, struct pbuf *q, const ip_addr_t *ipaddr, u16_t port) {
+	struct netif *netif = wireguardif_underlying_netif(device, ipaddr);
+	if (netif == NULL) {
+		return ERR_RTE;
+	}
+	return udp_sendto_if(device->udp_pcb, q, ipaddr, port, netif);
+}
+
 static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct wireguard_peer *peer) {
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
 	// Send to last know port, not the connect port
 	//TODO: Support DSCP and ECN - lwip requires this set on PCB globally, not per packet
-	return udp_sendto_if(device->udp_pcb, q, &peer->ip, peer->port, device->underlying_netif);
+	return wireguardif_udp_output(device, q, &peer->ip, peer->port);
 }
 
 static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip_addr_t *ipaddr, u16_t port) {
-	return udp_sendto_if(device->udp_pcb, q, ipaddr, port, device->underlying_netif);
+	return wireguardif_udp_output(device, q, ipaddr, port);
 }
 
 static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, const ip_addr_t *ipaddr, struct wireguard_peer *peer) {
@@ -221,9 +312,9 @@ static err_t wireguardif_output(struct netif *netif, struct pbuf *q, const ip4_a
 	}
 }
 
-static void wireguardif_send_keepalive(struct wireguard_device *device, struct wireguard_peer *peer) {
+static err_t wireguardif_send_keepalive(struct wireguard_device *device, struct wireguard_peer *peer) {
 	// Send a NULL packet as a keep-alive
-	wireguardif_output_to_peer(device->netif, NULL, NULL, peer);
+	return wireguardif_output_to_peer(device->netif, NULL, NULL, peer);
 }
 
 static void wireguardif_process_response_message(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *response, const ip_addr_t *addr, u16_t port) {
@@ -303,7 +394,12 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 			if (pbuf) {
 				// Decrypt the packet
 				memset(pbuf->payload, 0, pbuf->tot_len);
-				if (wireguard_decrypt_packet(pbuf->payload, src, src_len, nonce, keypair)) {
+				// Check the counter right after authenticating and before acting on
+				// the packet in any way, keep-alives included: a replayed packet still
+				// authenticates, so without this a captured one, sent again from
+				// another address, would move the peer's endpoint there.
+				if (wireguard_decrypt_packet(pbuf->payload, src, src_len, nonce, keypair) &&
+						wireguard_check_replay(keypair, nonce)) {
 
 					// 3. Since the packet has authenticated correctly, the source IP of the outer UDP/IP packet is used to update the endpoint for peer TrMv...WXX0.
 					// Update the peer location
@@ -327,46 +423,41 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 					if (pbuf->tot_len > 0) {
 						//4a. Once the packet payload is decrypted, the interface has a plaintext packet. If this is not an IP packet, it is dropped.
 						iphdr = (struct ip_hdr *)pbuf->payload;
-						// Check for packet replay / dupes
-						if (wireguard_check_replay(keypair, nonce)) {
 
-							// 4b. Otherwise, WireGuard checks to see if the source IP address of the plaintext inner-packet routes correspondingly in the cryptokey routing table
-							// Also check packet length!
+						// 4b. Otherwise, WireGuard checks to see if the source IP address of the plaintext inner-packet routes correspondingly in the cryptokey routing table
+						// Also check packet length!
 #if LWIP_IPV4
-							if (IPH_V(iphdr) == 4) {
-								ip_addr_copy_from_ip4(dest, iphdr->dest);
-								for (x=0; x < WIREGUARD_MAX_SRC_IPS; x++) {
-									if (peer->allowed_source_ips[x].valid) {
-										if (ip_addr_netcmp(&dest, &peer->allowed_source_ips[x].ip, ip_2_ip4(&peer->allowed_source_ips[x].mask))) {
-											dest_ok = true;
-											header_len = PP_NTOHS(IPH_LEN(iphdr));
-											break;
-										}
+						if (IPH_V(iphdr) == 4) {
+							ip_addr_copy_from_ip4(dest, iphdr->dest);
+							for (x=0; x < WIREGUARD_MAX_SRC_IPS; x++) {
+								if (peer->allowed_source_ips[x].valid) {
+									if (ip_addr_netcmp(&dest, &peer->allowed_source_ips[x].ip, ip_2_ip4(&peer->allowed_source_ips[x].mask))) {
+										dest_ok = true;
+										header_len = PP_NTOHS(IPH_LEN(iphdr));
+										break;
 									}
 								}
 							}
+						}
 #endif /* LWIP_IPV4 */
 #if LWIP_IPV6
-							if (IPH_V(iphdr) == 6) {
-								// TODO: IPV6 support for route filtering
-								header_len = PP_NTOHS(IPH_LEN(iphdr));
-								dest_ok = true;
-							}
+						if (IPH_V(iphdr) == 6) {
+							// TODO: IPV6 support for route filtering
+							header_len = PP_NTOHS(IPH_LEN(iphdr));
+							dest_ok = true;
+						}
 #endif /* LWIP_IPV6 */
-							if (header_len <= pbuf->tot_len) {
+						if (header_len <= pbuf->tot_len) {
 
-								// 5. If the plaintext packet has not been dropped, it is inserted into the receive queue of the wg0 interface.
-								if (dest_ok) {
-									// Send packet to be process by LWIP
-									ip_input(pbuf, device->netif);
-									// pbuf is owned by IP layer now
-									pbuf = NULL;
-								}
-							} else {
-								// IP header is corrupt or lied about packet size
+							// 5. If the plaintext packet has not been dropped, it is inserted into the receive queue of the wg0 interface.
+							if (dest_ok) {
+								// Send packet to be process by LWIP
+								ip_input(pbuf, device->netif);
+								// pbuf is owned by IP layer now
+								pbuf = NULL;
 							}
 						} else {
-							// This is a duplicate packet / replayed / too far out of order
+							// IP header is corrupt or lied about packet size
 						}
 					} else {
 						// This was a keep-alive packet
@@ -567,6 +658,14 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 	struct message_cookie_reply *msg_cookie;
 	struct message_transport_data *msg_data;
 
+	// The socket listens on every interface; encrypted traffic never arrives
+	// through the tunnel itself, and taking it from there would let a packet
+	// inside the tunnel move the peer's endpoint address.
+	if (ip_current_input_netif() == device->netif) {
+		pbuf_free(p);
+		return;
+	}
+
 	uint8_t type = wireguard_get_message_type(data, len);
 
 	switch (type) {
@@ -729,6 +828,17 @@ err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *cu
 		if (current_port) {
 			*current_port = peer->port;
 		}
+	}
+	return result;
+}
+
+err_t wireguardif_send_keepalive_now(struct netif *netif, u8_t peer_index) {
+	struct wireguard_peer *peer;
+	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
+	if (result == ERR_OK) {
+		// Any valid session will do, whether or not the peer is marked active; without one
+		// this fails with ERR_CONN and the timer's handshake path takes over
+		result = wireguardif_send_keepalive((struct wireguard_device *)netif->state, peer);
 	}
 	return result;
 }
@@ -959,54 +1069,11 @@ static void wireguardif_tmr(void *arg) {
 
 err_t wireguardif_init(struct netif *netif) {
 	err_t result;
-	esp_err_t err = ESP_FAIL;
 	struct wireguardif_init_data *init_data;
 	struct wireguard_device *device;
 	struct udp_pcb *udp;
 	uint8_t private_key[WIREGUARD_PRIVATE_KEY_LEN];
 	size_t private_key_len = sizeof(private_key);
-
-	struct netif* underlying_netif = NULL;
-
-#if (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
-	char lwip_netif_name[8] = {0,};
-
-	// list of interfaces to try to bind wireguard to
-	const char* ifkeys[3] = {"WIFI_STA_DEF", "ETH_DEF", "PPP_DEF"};
-
-	// ifkey will contain the selected interface key
-	const char* ifkey = NULL;
-
-	ESP_LOGD(TAG, "looking for available network interface");
-	for (int i = 0; i < sizeof(ifkeys) / sizeof(char *) && err != ESP_OK; i++) {
-		ifkey = ifkeys[i];
-		err = esp_netif_get_netif_impl_name(esp_netif_get_handle_from_ifkey(ifkey), lwip_netif_name);
-		ESP_LOGV(TAG, "esp_netif_get_netif_impl_name(%s): %s", ifkey, esp_err_to_name(err));
-	}
-	if (err != ESP_OK) {
-		ESP_LOGE(TAG, "could not find an available network interface");
-		result = ERR_IF;
-		goto fail;
-	}
-
-	underlying_netif = netif_find(lwip_netif_name);
-
-	if (underlying_netif == NULL) {
-		ESP_LOGE(TAG, "netif_find: cannot find %s (%s)", ifkey, lwip_netif_name);
-		result = ERR_IF;
-		goto fail;
-	}
-#else  // (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
-	underlying_netif = netif_default;
-
-	if (underlying_netif == NULL) {
-		ESP_LOGE(TAG, "netif_find: cannot find default netif");
-		result = ERR_IF;
-		goto fail;
-	}
-#endif  // (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
-
-	ESP_LOGV(TAG, "underlying_netif = %p", underlying_netif);
 
 	LWIP_ASSERT("netif != NULL", (netif != NULL));
 	LWIP_ASSERT("state != NULL", (netif->state != NULL));
@@ -1028,13 +1095,21 @@ err_t wireguardif_init(struct netif *netif) {
 			udp = udp_new_ip_type(IPADDR_TYPE_ANY);
 
 			if (udp) {
-				result = udp_bind(udp, IP_ANY_TYPE, init_data->listen_port); // Note this listens on all interfaces! Really just want the passed netif
+				result = udp_bind(udp, IP_ANY_TYPE, init_data->listen_port);
 				if (result == ERR_OK) {
 					device = (struct wireguard_device *)mem_calloc(1, sizeof(struct wireguard_device));
 					if (device) {
 						device->netif = netif;
-						device->underlying_netif = underlying_netif;
-						udp_bind_netif(udp, underlying_netif);
+						// Without a bind_netif the encrypted traffic follows the routing table
+						// and is accepted from any interface but the tunnel itself
+						device->underlying_netif = init_data->bind_netif;
+						if (init_data->bind_netif) {
+							udp_bind_netif(udp, init_data->bind_netif);
+						}
+#if (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
+						// Resolved once here: the lookup is too costly for every packet
+						device->ap_netif = (struct netif *)esp_netif_get_netif_impl(esp_netif_get_handle_from_ifkey("WIFI_AP_DEF"));
+#endif
 
 						device->udp_pcb = udp;
 						// Per-wireguard netif/device setup
@@ -1086,7 +1161,6 @@ err_t wireguardif_init(struct netif *netif) {
 	} else {
 		result = ERR_ARG;
 	}
-fail:
 	return result;
 }
 
