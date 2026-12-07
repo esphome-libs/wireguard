@@ -99,9 +99,10 @@ static bool wireguardif_can_send_initiation(struct wireguard_peer *peer) {
 // running next to the station, would swallow the packets, and one without a
 // source address of a fitting scope cannot reach the endpoint at all. So the
 // ESP-IDF access point found at init is passed over, as is an IPv4 interface
-// without a gateway beyond itself and an IPv6 interface whose best source
-// address for the endpoint is loopback or, for an endpoint beyond the link,
-// link-local.
+// that is its own gateway (how an access point is set up) or that has no
+// gateway while the endpoint lies outside its subnet, and an IPv6 interface
+// whose best source address for the endpoint is loopback or, for an endpoint
+// beyond the link, link-local.
 static bool wireguardif_is_uplink(struct wireguard_device *device, struct netif *netif, const ip_addr_t *ipaddr) {
 	if ((netif == device->netif) || !netif_is_up(netif) || !netif_is_link_up(netif)) {
 		return false;
@@ -115,7 +116,14 @@ static bool wireguardif_is_uplink(struct wireguard_device *device, struct netif 
 	if (IP_IS_V4(ipaddr)) {
 		const ip4_addr_t *addr = netif_ip4_addr(netif);
 		const ip4_addr_t *gw = netif_ip4_gw(netif);
-		return !ip4_addr_isany(addr) && !ip4_addr_isloopback(addr) && !ip4_addr_isany(gw) && !ip4_addr_cmp(gw, addr);
+		if (ip4_addr_isany(addr) || ip4_addr_isloopback(addr) || ip4_addr_cmp(gw, addr)) {
+			return false;
+		}
+		// An endpoint on the interface's own subnet is reached without a gateway
+		if (ip4_addr_netcmp(ip_2_ip4(ipaddr), addr, netif_ip4_netmask(netif))) {
+			return true;
+		}
+		return !ip4_addr_isany(gw);
 	}
 #endif /* LWIP_IPV4 */
 #if LWIP_IPV6
