@@ -144,8 +144,11 @@ static bool wireguardif_is_uplink(struct wireguard_device *device, struct netif 
 // Plain lwIP routing is not enough: when the WireGuard netif is the default or
 // its subnet covers the endpoint, lwIP routes the encrypted packet back into
 // the tunnel itself, or finds no route at all while the tunnel's link is down
-// (before the first handshake and after the keys expired). In both cases use
-// the first other interface that can serve as an uplink.
+// (before the first handshake and after the keys expired); and when the
+// endpoint falls inside the soft access point's subnet, it routes the packet
+// to the access point clients. So the routed interface is used only if it
+// can serve as an uplink, else the default interface if it can, else the
+// first other interface that can.
 static struct netif *wireguardif_underlying_netif(struct wireguard_device *device, const ip_addr_t *ipaddr) {
 	struct netif *netif;
 
@@ -154,8 +157,11 @@ static struct netif *wireguardif_underlying_netif(struct wireguard_device *devic
 	}
 
 	netif = ip_route(&device->udp_pcb->local_ip, ipaddr);
-	if ((netif != NULL) && (netif != device->netif)) {
+	if ((netif != NULL) && wireguardif_is_uplink(device, netif, ipaddr)) {
 		return netif;
+	}
+	if ((netif_default != NULL) && wireguardif_is_uplink(device, netif_default, ipaddr)) {
+		return netif_default;
 	}
 
 	NETIF_FOREACH(netif) {
