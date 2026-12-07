@@ -181,9 +181,10 @@ esp_err_t esp_wireguard_latest_handshake(const wireguard_ctx_t *ctx, time_t *res
  * waiting for the persistent keepalive interval or a new handshake.
  *
  * The call serialises itself with the lwIP core, so the caller needs no lock:
- * - ESP-IDF 5 and later (also under Arduino), with or without
- *   CONFIG_LWIP_TCPIP_CORE_LOCKING: callable from any task, including the
- *   tcpip thread and a task that already holds the core lock.
+ * - ESP-IDF 5.0.2 and later, and 4.4.5 and later in the 4.4 series (also
+ *   under Arduino), with or without CONFIG_LWIP_TCPIP_CORE_LOCKING: callable
+ *   from any task, including the tcpip thread and a task that already holds
+ *   the core lock.
  * - Other lwIP ports with an OS (for example LibreTiny, older ESP-IDF):
  *   callable from any task except the tcpip thread and a task holding the
  *   core lock, the same rule as for lwIP's netifapi calls.

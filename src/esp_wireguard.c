@@ -50,8 +50,11 @@
 #endif
 #if defined(ESP_PLATFORM) && !defined(ESP8266) && !defined(LIBRETINY)
 #include "esp_idf_version.h"
-#if ESP_IDF_VERSION_MAJOR >= 5
-// sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER) is an ESP-IDF addition to lwIP
+// sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER) is an ESP-IDF addition to lwIP,
+// declared by its lwIP port from v5.0.2 on and, in the 4.4 series, from v4.4.5
+// on; older versions only get the tcpip_api_call() path.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 2) || \
+    (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 4, 5) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0))
 #define WG_CORE_HOLDER_QUERY 1
 #endif
 #endif
