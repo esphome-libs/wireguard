@@ -980,7 +980,15 @@ err_t wireguardif_init(struct netif *netif) {
 	ESP_LOGD(TAG, "looking for available network interface");
 	for (int i = 0; i < sizeof(ifkeys) / sizeof(char *) && err != ESP_OK; i++) {
 		ifkey = ifkeys[i];
-		err = esp_netif_get_netif_impl_name(esp_netif_get_handle_from_ifkey(ifkey), lwip_netif_name);
+		esp_netif_t *esp_netif = esp_netif_get_handle_from_ifkey(ifkey);
+		// Skip interfaces that exist but are down (e.g. Wi-Fi STA while the device runs on PPP/LTE),
+		// otherwise every packet is sent to a dead interface.
+		if (esp_netif == NULL || !esp_netif_is_netif_up(esp_netif)) {
+			err = ESP_ERR_INVALID_STATE;
+			ESP_LOGV(TAG, "%s: not available or down", ifkey);
+			continue;
+		}
+		err = esp_netif_get_netif_impl_name(esp_netif, lwip_netif_name);
 		ESP_LOGV(TAG, "esp_netif_get_netif_impl_name(%s): %s", ifkey, esp_err_to_name(err));
 	}
 	if (err != ESP_OK) {
