@@ -112,6 +112,8 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
 	uint32_t now;
 	struct wireguard_keypair *keypair = &peer->curr_keypair;
 
+	LWIP_UNUSED_ARG(ipaddr);
+
 	// Note: We may not be able to use the current keypair if we haven't received data, may need to resort to using previous keypair
 	if (keypair->valid && (!keypair->initiator) && (keypair->last_rx == 0)) {
 		keypair = &peer->prev_keypair;
@@ -277,11 +279,11 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 	size_t src_len;
 	struct pbuf *pbuf;
 	struct ip_hdr *iphdr;
-	ip_addr_t dest;
-	bool dest_ok = false;
+	ip_addr_t src_ip;
+	bool src_ok = false;
 	int x;
 	uint32_t now;
-	uint16_t header_len = 0xFFFF;
+	uint32_t header_len = UINT32_MAX;
 	uint32_t idx = data_hdr->receiver;
 
 	keypair = get_peer_keypair_for_idx(peer, idx);
@@ -289,56 +291,64 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 	if (keypair) {
 		if (
 				(keypair->receiving_valid) &&
-				!wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME) &&
-				(keypair->sending_counter < REJECT_AFTER_MESSAGES)
-
+				!wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME)
 		) {
 
 			nonce = U8TO64_LITTLE(data_hdr->counter);
 			src = &data_hdr->enc_packet[0];
 			src_len = data_len;
 
-			// We don't know the unpadded size until we have decrypted the packet and validated/inspected the IP header
-			pbuf = pbuf_alloc(PBUF_TRANSPORT, src_len - WIREGUARD_AUTHTAG_LEN, PBUF_RAM);
+			pbuf = NULL;
+			// 6.2 Refuse to receive any more transport data messages after Reject-After-Messages
+			// The counter has not been authenticated yet so only drop this packet, don't destroy the keypair
+			if (nonce < REJECT_AFTER_MESSAGES) {
+				// We don't know the unpadded size until we have decrypted the packet and validated/inspected the IP header
+				pbuf = pbuf_alloc(PBUF_TRANSPORT, src_len - WIREGUARD_AUTHTAG_LEN, PBUF_RAM);
+			}
 			if (pbuf) {
 				// Decrypt the packet
 				memset(pbuf->payload, 0, pbuf->tot_len);
 				if (wireguard_decrypt_packet(pbuf->payload, src, src_len, nonce, keypair)) {
 
-					// 3. Since the packet has authenticated correctly, the source IP of the outer UDP/IP packet is used to update the endpoint for peer TrMv...WXX0.
-					// Update the peer location
-					update_peer_addr(peer, addr, port);
+					// 5.4.6 The counter is checked against the sliding window only after having verified the authentication tag
+					// This must happen before any peer state is updated, and applies to keep-alive packets too (6.5)
+					if (wireguard_check_replay(keypair, nonce)) {
 
-					now = wireguard_sys_now();
-					keypair->last_rx = now;
-					peer->last_rx = now;
+						// 3. Since the packet has authenticated correctly, the source IP of the outer UDP/IP packet is used to update the endpoint for peer TrMv...WXX0.
+						// Update the peer location
+						update_peer_addr(peer, addr, port);
 
-					// Might need to shuffle next key --> current keypair
-					keypair_update(peer, keypair);
+						now = wireguard_sys_now();
+						keypair->last_rx = now;
+						peer->last_rx = now;
 
-					// Check to see if we should rekey
-					if (keypair->initiator && wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME - peer->keepalive_interval - REKEY_TIMEOUT)) {
-						peer->send_handshake = true;
-					}
+						// Check to see if we should rekey
+						if (keypair->initiator && wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME - peer->keepalive_interval - REKEY_TIMEOUT)) {
+							peer->send_handshake = true;
+						}
 
-					// Make sure that link is reported as up
-					netif_set_link_up(device->netif);
+						// Might need to shuffle next key --> current keypair
+						// Note: if this was the next keypair it has now been moved to current and keypair must not be used after this
+						keypair_update(peer, keypair);
+						keypair = NULL;
 
-					if (pbuf->tot_len > 0) {
-						//4a. Once the packet payload is decrypted, the interface has a plaintext packet. If this is not an IP packet, it is dropped.
-						iphdr = (struct ip_hdr *)pbuf->payload;
-						// Check for packet replay / dupes
-						if (wireguard_check_replay(keypair, nonce)) {
+						// Make sure that link is reported as up
+						netif_set_link_up(device->netif);
+
+						if (pbuf->tot_len > 0) {
+							//4a. Once the packet payload is decrypted, the interface has a plaintext packet. If this is not an IP packet, it is dropped.
+							iphdr = (struct ip_hdr *)pbuf->payload;
 
 							// 4b. Otherwise, WireGuard checks to see if the source IP address of the plaintext inner-packet routes correspondingly in the cryptokey routing table
 							// Also check packet length!
 #if LWIP_IPV4
-							if (IPH_V(iphdr) == 4) {
-								ip_addr_copy_from_ip4(dest, iphdr->dest);
+							// The plaintext length is set by the (authenticated) peer and need not be padded so make sure there is a full header before reading it
+							if ((IPH_V(iphdr) == 4) && (pbuf->tot_len >= IP_HLEN)) {
+								ip_addr_copy_from_ip4(src_ip, iphdr->src);
 								for (x=0; x < WIREGUARD_MAX_SRC_IPS; x++) {
 									if (peer->allowed_source_ips[x].valid) {
-										if (ip_addr_netcmp(&dest, &peer->allowed_source_ips[x].ip, ip_2_ip4(&peer->allowed_source_ips[x].mask))) {
-											dest_ok = true;
+										if (ip_addr_netcmp(&src_ip, &peer->allowed_source_ips[x].ip, ip_2_ip4(&peer->allowed_source_ips[x].mask))) {
+											src_ok = true;
 											header_len = PP_NTOHS(IPH_LEN(iphdr));
 											break;
 										}
@@ -347,16 +357,20 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 							}
 #endif /* LWIP_IPV4 */
 #if LWIP_IPV6
-							if (IPH_V(iphdr) == 6) {
-								// TODO: IPV6 support for route filtering
-								header_len = PP_NTOHS(IPH_LEN(iphdr));
-								dest_ok = true;
+							if ((IP_HDR_GET_VERSION(pbuf->payload) == 6) && (pbuf->tot_len >= IP6_HLEN)) {
+								struct ip6_hdr *ip6hdr = (struct ip6_hdr *)pbuf->payload;
+								ip_addr_copy_from_ip6_packed(src_ip, ip6hdr->src);
+								// match src_ip against the peer's IPv6 allowed prefixes, then:
+								header_len = IP6H_PLEN(ip6hdr) + IP6_HLEN;
+
+								// TODO: IPV6 support for route filtering - drop everything until support is added
+								src_ok = false;
 							}
 #endif /* LWIP_IPV6 */
 							if (header_len <= pbuf->tot_len) {
 
 								// 5. If the plaintext packet has not been dropped, it is inserted into the receive queue of the wg0 interface.
-								if (dest_ok) {
+								if (src_ok) {
 									// Send packet to be process by LWIP
 									ip_input(pbuf, device->netif);
 									// pbuf is owned by IP layer now
@@ -366,10 +380,10 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 								// IP header is corrupt or lied about packet size
 							}
 						} else {
-							// This is a duplicate packet / replayed / too far out of order
+							// This was a keep-alive packet
 						}
 					} else {
-						// This was a keep-alive packet
+						// This is a duplicate packet / replayed / too far out of order
 					}
 				}
 
@@ -380,9 +394,9 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 
 
 		} else {
-			//After Reject-After-Messages transport data messages or after the current secure session is Reject- After-Time seconds old,
-			// whichever comes first, WireGuard will refuse to send or receive any more transport data messages using the current secure session,
-			// until a new secure session is created through the 1-RTT handshake
+			// After the current secure session is Reject-After-Time seconds old WireGuard will refuse to send or receive any more transport data
+			// messages using the current secure session, until a new secure session is created through the 1-RTT handshake
+			// Note: Reject-After-Messages is checked above against the received counter, which only drops the packet as it is not yet authenticated
 			keypair_destroy(keypair);
 		}
 
@@ -449,15 +463,16 @@ static size_t get_source_addr_port(const ip_addr_t *addr, u16_t port, uint8_t *b
 	}
 #endif
 #if LWIP_IPV6
-	if (IP_IS_V6(addr) && (buflen >= 16)) {
-		U16TO8_BIG(buf + result + 0, IP6_ADDR_BLOCK1(ip_2_ip6(addr)));
-		U16TO8_BIG(buf + result + 2, IP6_ADDR_BLOCK2(ip_2_ip6(addr)));
-		U16TO8_BIG(buf + result + 4, IP6_ADDR_BLOCK3(ip_2_ip6(addr)));
-		U16TO8_BIG(buf + result + 6, IP6_ADDR_BLOCK4(ip_2_ip6(addr)));
-		U16TO8_BIG(buf + result + 8, IP6_ADDR_BLOCK5(ip_2_ip6(addr)));
-		U16TO8_BIG(buf + result + 10, IP6_ADDR_BLOCK6(ip_2_ip6(addr)));
-		U16TO8_BIG(buf + result + 12, IP6_ADDR_BLOCK7(ip_2_ip6(addr)));
-		U16TO8_BIG(buf + result + 14, IP6_ADDR_BLOCK8(ip_2_ip6(addr)));
+	if (IP_IS_V6(addr) && (buflen >= result + 16)) {
+		const ip6_addr_t *addr6 = ip_2_ip6(addr);
+		U16TO8_BIG(buf + result + 0, IP6_ADDR_BLOCK1(addr6));
+		U16TO8_BIG(buf + result + 2, IP6_ADDR_BLOCK2(addr6));
+		U16TO8_BIG(buf + result + 4, IP6_ADDR_BLOCK3(addr6));
+		U16TO8_BIG(buf + result + 6, IP6_ADDR_BLOCK4(addr6));
+		U16TO8_BIG(buf + result + 8, IP6_ADDR_BLOCK5(addr6));
+		U16TO8_BIG(buf + result + 10, IP6_ADDR_BLOCK6(addr6));
+		U16TO8_BIG(buf + result + 12, IP6_ADDR_BLOCK7(addr6));
+		U16TO8_BIG(buf + result + 14, IP6_ADDR_BLOCK8(addr6));
 		result += 16;
 	}
 #endif
@@ -556,6 +571,7 @@ static bool wireguardif_check_response_message(struct wireguard_device *device, 
 void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
 	LWIP_ASSERT("wireguardif_network_rx: invalid arg", arg != NULL);
 	LWIP_ASSERT("wireguardif_network_rx: invalid pbuf", p != NULL);
+	LWIP_UNUSED_ARG(pcb);
 	// We have received a packet from the base_netif to our UDP port - process this as a possible Wireguard packet
 	struct wireguard_device *device = (struct wireguard_device *)arg;
 	struct wireguard_peer *peer;
@@ -605,12 +621,8 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 			msg_cookie = (struct message_cookie_reply *)data;
 			peer = peer_lookup_by_handshake(device, msg_cookie->receiver);
 			if (peer) {
-				if (wireguard_process_cookie_message(device, peer, msg_cookie)) {
-					// Update the peer location
-					update_peer_addr(peer, addr, port);
-
-					// Don't send anything out - we stay quiet until the next initiation message
-				}
+				// Process the cookie message but don't send anything out until next initiation message
+				wireguard_process_cookie_message(device, peer, msg_cookie);
 			}
 			break;
 
@@ -876,22 +888,11 @@ static bool should_send_keepalive(struct wireguard_peer *peer) {
 	return result;
 }
 
-static bool should_destroy_current_keypair(struct wireguard_peer *peer) {
+static bool should_destroy_keypair(struct wireguard_keypair *keypair) {
 	bool result = false;
-	if (peer->curr_keypair.valid &&
-			(wireguard_expired(peer->curr_keypair.keypair_millis, REJECT_AFTER_TIME) ||
-			(peer->curr_keypair.sending_counter >= REJECT_AFTER_MESSAGES))
-		) {
-		result = true;
-	}
-	return result;
-}
-
-static bool should_destroy_prev_keypair(struct wireguard_peer *peer) {
-	bool result = false;
-	if (peer->prev_keypair.valid &&
-			(wireguard_expired(peer->prev_keypair.keypair_millis, REJECT_AFTER_TIME) ||
-			(peer->prev_keypair.sending_counter >= REJECT_AFTER_MESSAGES))
+	if (keypair->valid &&
+			(wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME) ||
+			(keypair->sending_counter >= REJECT_AFTER_MESSAGES))
 		) {
 		result = true;
 	}
@@ -900,7 +901,9 @@ static bool should_destroy_prev_keypair(struct wireguard_peer *peer) {
 
 static bool should_reset_peer(struct wireguard_peer *peer) {
 	bool result = false;
-	if (peer->curr_keypair.valid && (wireguard_expired(peer->curr_keypair.keypair_millis, REJECT_AFTER_TIME * 3))) {
+	// 6.3 If no new secure session is created after (Reject-After-Time * 3) seconds, the current secure session, the previous secure session,
+	// and potentially the next secure session are discarded and zeroed out, in addition to any possible partially-completed handshake states and ephemeral keys
+	if ((peer->last_session_millis != 0) && wireguard_expired(peer->last_session_millis, REJECT_AFTER_TIME * 3)) {
 		result = true;
 	}
 	return result;
@@ -924,18 +927,25 @@ static void wireguardif_tmr(void *arg) {
 				keypair_destroy(&peer->next_keypair);
 				keypair_destroy(&peer->curr_keypair);
 				keypair_destroy(&peer->prev_keypair);
-				// TODO: Also destroy handshake?
+				crypto_zero(&peer->handshake, sizeof(struct wireguard_handshake));
+				peer->handshake.valid = false;
+				peer->last_session_millis = 0;
 
-				// Revert back to default IP/port if these were altered
-				peer->ip = peer->connect_ip;
-				peer->port = peer->connect_port;
+				// Revert back to the configured IP/port if these were altered - if there is no configured endpoint keep the learned one
+				if (!ip_addr_isany(&peer->connect_ip) && (peer->connect_port != 0)) {
+					peer->ip = peer->connect_ip;
+					peer->port = peer->connect_port;
+				}
 			}
-			if (should_destroy_current_keypair(peer)) {
-				// Destroy current keypair
+			// Destroy any keypairs that can no longer be used to send or receive
+			if (should_destroy_keypair(&peer->curr_keypair)) {
 				keypair_destroy(&peer->curr_keypair);
 			}
-			if (should_destroy_prev_keypair(peer)) {
+			if (should_destroy_keypair(&peer->prev_keypair)) {
 				keypair_destroy(&peer->prev_keypair);
+			}
+			if (should_destroy_keypair(&peer->next_keypair)) {
+				keypair_destroy(&peer->next_keypair);
 			}
 			if (should_send_keepalive(peer)) {
 				wireguardif_send_keepalive(device, peer);
@@ -1087,6 +1097,8 @@ err_t wireguardif_init(struct netif *netif) {
 		result = ERR_ARG;
 	}
 fail:
+	// Wipe the decoded private key - a copy is kept in the device structure
+	crypto_zero(private_key, sizeof(private_key));
 	return result;
 }
 
