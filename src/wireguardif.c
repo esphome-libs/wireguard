@@ -89,15 +89,26 @@ static bool wireguardif_can_send_initiation(struct wireguard_peer *peer) {
 	return ((peer->last_initiation_tx == 0) || (wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)));
 }
 
+static wireguardif_output_hook_t output_hook = NULL;
+static void *output_hook_arg = NULL;
+
+void wireguardif_set_output_hook(wireguardif_output_hook_t fn, void *arg) {
+	output_hook_arg = arg;
+	output_hook = fn;
+}
+
+static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip_addr_t *ipaddr, u16_t port) {
+	if (output_hook) {
+		return output_hook(q, output_hook_arg);
+	}
+	return udp_sendto_if(device->udp_pcb, q, ipaddr, port, device->underlying_netif);
+}
+
 static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct wireguard_peer *peer) {
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
 	// Send to last know port, not the connect port
 	//TODO: Support DSCP and ECN - lwip requires this set on PCB globally, not per packet
-	return udp_sendto_if(device->udp_pcb, q, &peer->ip, peer->port, device->underlying_netif);
-}
-
-static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip_addr_t *ipaddr, u16_t port) {
-	return udp_sendto_if(device->udp_pcb, q, ipaddr, port, device->underlying_netif);
+	return wireguardif_device_output(device, q, &peer->ip, peer->port);
 }
 
 static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, const ip_addr_t *ipaddr, struct wireguard_peer *peer) {
@@ -1114,6 +1125,23 @@ void wireguardif_peer_init(struct wireguardif_peer *peer) {
 	ip_addr_set_any(false, &peer->allowed_mask);
 	memset(peer->greatest_timestamp, 0, sizeof(peer->greatest_timestamp));
 	peer->preshared_key = NULL;
+}
+
+err_t wireguardif_inject(struct netif *netif, struct pbuf *p) {
+	struct wireguard_device *device = (struct wireguard_device *)netif->state;
+	int x;
+	if (device) {
+		for (x=0; x < WIREGUARD_MAX_PEERS; x++) {
+			struct wireguard_peer *peer = &device->peers[x];
+			if (peer->valid) {
+				// Pass the peer's own address, so that its endpoint stays what it was
+				wireguardif_network_rx(device, device->udp_pcb, p, &peer->ip, peer->port);
+				return ERR_OK;
+			}
+		}
+	}
+	pbuf_free(p);
+	return ERR_CONN;
 }
 
 void wireguardif_shutdown(struct netif *netif) {

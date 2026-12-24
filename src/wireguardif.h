@@ -146,6 +146,16 @@ time_t wireguardif_latest_handshake(struct netif *netif, u8_t peer_index);
 // Add ip/mask to the list of allowed ips of the given peer
 err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index, ip_addr_t ip, ip_addr_t mask);
 
+// Send WireGuard packets through something other than UDP. When a hook is set, every outgoing packet goes to it instead
+// of the UDP socket; NULL goes back to UDP. The hook runs on the lwIP thread, must not block, and does not own q.
+// It stays set when the interface is removed and added again. Call with the lwIP core locked.
+typedef err_t (*wireguardif_output_hook_t)(struct pbuf *q, void *arg);
+void wireguardif_set_output_hook(wireguardif_output_hook_t fn, void *arg);
+
+// Hand over a packet received by other means, as if it came from the first peer's current endpoint.
+// p must be a single pbuf (not a chain); this takes ownership of it. lwIP thread only.
+err_t wireguardif_inject(struct netif *netif, struct pbuf *p);
+
 #ifdef __cplusplus
 }
 #endif
