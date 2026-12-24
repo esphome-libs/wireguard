@@ -370,10 +370,14 @@ esp_err_t esp_wireguard_disconnect(wireguard_ctx_t *ctx)
     }
 
     wireguard_peer_index = WIREGUARDIF_INVALID_INDEX;
+    // The saved default may be down by now (Wi-Fi after a failover), so put it back only if the tunnel is the default
+    const bool was_default = netif_default == ctx->netif;
     wireguardif_shutdown(ctx->netif);
     netif_remove(ctx->netif);
     wireguardif_fini(ctx->netif);
-    netif_set_default(ctx->netif_default);
+    if (was_default) {
+        netif_set_default(ctx->netif_default);
+    }
     ctx->netif = NULL;
 
     err = ESP_OK;
