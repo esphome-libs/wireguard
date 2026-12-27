@@ -74,6 +74,7 @@ extern "C" {
 #define REKEY_AFTER_TIME			(120)
 #define REJECT_AFTER_TIME			(180)
 #define REKEY_TIMEOUT				(5)
+#define KEEPALIVE_TIMEOUT			(10)
 
 struct wireguard_keypair {
 	bool valid;
@@ -172,6 +173,10 @@ struct wireguard_peer {
 	// last_tx and last_rx of data packets
 	uint32_t last_tx;
 	uint32_t last_rx;
+
+	// Data has arrived since we last sent anything, the first of it at unanswered_rx
+	bool unanswered;
+	uint32_t unanswered_rx;
 
 	// We set this flag on RX/TX of packets if we think that we should initiate a new handshake
 	bool send_handshake;
