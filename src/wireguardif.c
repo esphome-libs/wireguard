@@ -575,13 +575,23 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 	// We have received a packet from the base_netif to our UDP port - process this as a possible Wireguard packet
 	struct wireguard_device *device = (struct wireguard_device *)arg;
 	struct wireguard_peer *peer;
-	uint8_t *data = p->payload;
-	size_t len = p->len; // This buf, not chained ones
+	uint8_t *data;
+	size_t len;
 
 	struct message_handshake_initiation *msg_initiation;
 	struct message_handshake_response *msg_response;
 	struct message_cookie_reply *msg_cookie;
 	struct message_transport_data *msg_data;
+
+	// The code below needs the packet in one piece; a single pbuf is returned as is
+	p = pbuf_coalesce(p, PBUF_RAW);
+	if (p->next != NULL) {
+		// Not enough memory to merge the chain
+		pbuf_free(p);
+		return;
+	}
+	data = p->payload;
+	len = p->len;
 
 	uint8_t type = wireguard_get_message_type(data, len);
 
