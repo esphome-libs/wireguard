@@ -586,7 +586,7 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 	// The code below needs the packet in one piece; a single pbuf is returned as is
 	p = pbuf_coalesce(p, PBUF_RAW);
 	if (p->next != NULL) {
-		ESP_LOGW(TAG, "not enough memory to merge a received packet of %u bytes, dropping it", (unsigned)p->tot_len);
+		ESP_LOGE(TAG, "not enough memory to merge a received packet of %u bytes, dropping it", (unsigned)p->tot_len);
 		pbuf_free(p);
 		return;
 	}
