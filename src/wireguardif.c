@@ -1130,7 +1130,7 @@ void wireguardif_peer_init(struct wireguardif_peer *peer) {
 err_t wireguardif_inject(struct netif *netif, struct pbuf *p) {
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
 	int x;
-	if (device) {
+	if (device && device->udp_pcb) {  // no socket: shut down
 		for (x=0; x < WIREGUARD_MAX_PEERS; x++) {
 			struct wireguard_peer *peer = &device->peers[x];
 			if (peer->valid) {
