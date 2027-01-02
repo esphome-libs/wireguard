@@ -93,7 +93,12 @@ static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
 	// Send to last know port, not the connect port
 	//TODO: Support DSCP and ECN - lwip requires this set on PCB globally, not per packet
-	return udp_sendto_if(device->udp_pcb, q, &peer->ip, peer->port, device->underlying_netif);
+	err_t result = udp_sendto_if(device->udp_pcb, q, &peer->ip, peer->port, device->underlying_netif);
+	if (result == ERR_OK) {
+		// Handshakes count as an answer too
+		peer->unanswered = false;
+	}
+	return result;
 }
 
 static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip_addr_t *ipaddr, u16_t port) {
@@ -336,6 +341,11 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 						netif_set_link_up(device->netif);
 
 						if (pbuf->tot_len > 0) {
+							if (!peer->unanswered) {
+								peer->unanswered = true;
+								peer->unanswered_rx = now;
+							}
+
 							//4a. Once the packet payload is decrypted, the interface has a plaintext packet. If this is not an IP packet, it is dropped.
 							iphdr = (struct ip_hdr *)pbuf->payload;
 
@@ -888,11 +898,12 @@ static bool should_send_initiation(struct wireguard_peer *peer) {
 
 static bool should_send_keepalive(struct wireguard_peer *peer) {
 	bool result = false;
-	if (peer->keepalive_interval > 0) {
-		if ((peer->curr_keypair.valid) || (peer->prev_keypair.valid)) {
-			if (wireguard_expired(peer->last_tx, peer->keepalive_interval)) {
-				result = true;
-			}
+	if ((peer->curr_keypair.valid) || (peer->prev_keypair.valid)) {
+		if ((peer->keepalive_interval > 0) && wireguard_expired(peer->last_tx, peer->keepalive_interval)) {
+			result = true;
+		} else if (peer->unanswered && wireguard_expired(peer->unanswered_rx, KEEPALIVE_TIMEOUT)) {
+			// 6.5 Passive Keepalive: without it the peer takes the session for dead and starts a new handshake
+			result = true;
 		}
 	}
 	return result;
