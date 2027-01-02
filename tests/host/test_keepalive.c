@@ -193,6 +193,13 @@ int main(void) {
 	run(11000);
 	CHECK(board.sent[1] == 1);
 
+	start("a handshake response replaces the acknowledgement", 0);
+	send_data(&hub);
+	run(5000);
+	((struct wireguard_device *) hub.netif.state)->peers[0].send_handshake = true;
+	run(7000);
+	CHECK(board.sent[0] == 1 && board.sent[1] == 0);
+
 	start("a quiet tunnel without persistent keepalive stays quiet", 0);
 	run(60000);
 	CHECK(board.sent[1] == 0 && hub.sent[1] == 0);
