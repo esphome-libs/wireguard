@@ -52,6 +52,7 @@
 #if (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
 #include <sys/socket.h>
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #endif  // (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
 
 #include "wireguard.h"
@@ -977,6 +978,26 @@ static void wireguardif_tmr(void *arg) {
 }
 
 
+#if (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
+// An interface is up as soon as its link is, before DHCP has given it an address.
+// An IPv6 link-local address doesn't count either, it is there without a working uplink.
+static bool has_usable_address(const struct netif *netif) {
+#if LWIP_IPV4
+	if (!ip4_addr_isany_val(*netif_ip4_addr(netif))) {
+		return true;
+	}
+#endif
+#if LWIP_IPV6
+	for (int i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++) {
+		if (ip6_addr_isvalid(netif_ip6_addr_state(netif, i)) && !ip6_addr_islinklocal(netif_ip6_addr(netif, i))) {
+			return true;
+		}
+	}
+#endif
+	return false;
+}
+#endif  // (!defined(ESP8266) || defined(IDF_VER)) && !defined(LIBRETINY)
+
 err_t wireguardif_init(struct netif *netif) {
 	err_t result;
 	esp_err_t err = ESP_FAIL;
@@ -1000,7 +1021,16 @@ err_t wireguardif_init(struct netif *netif) {
 	ESP_LOGD(TAG, "looking for available network interface");
 	for (int i = 0; i < sizeof(ifkeys) / sizeof(char *) && err != ESP_OK; i++) {
 		ifkey = ifkeys[i];
-		err = esp_netif_get_netif_impl_name(esp_netif_get_handle_from_ifkey(ifkey), lwip_netif_name);
+		esp_netif_t *esp_netif = esp_netif_get_handle_from_ifkey(ifkey);
+		// Skip interfaces that exist but can't send (e.g. Wi-Fi STA while the device runs on PPP/LTE),
+		// otherwise every packet is sent to a dead interface.
+		if (esp_netif == NULL || !esp_netif_is_netif_up(esp_netif) ||
+				!has_usable_address((const struct netif *)esp_netif_get_netif_impl(esp_netif))) {
+			err = ESP_ERR_INVALID_STATE;
+			ESP_LOGV(TAG, "%s: not available, down or without an address", ifkey);
+			continue;
+		}
+		err = esp_netif_get_netif_impl_name(esp_netif, lwip_netif_name);
 		ESP_LOGV(TAG, "esp_netif_get_netif_impl_name(%s): %s", ifkey, esp_err_to_name(err));
 	}
 	if (err != ESP_OK) {
