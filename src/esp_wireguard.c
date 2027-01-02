@@ -370,10 +370,13 @@ esp_err_t esp_wireguard_disconnect(wireguard_ctx_t *ctx)
     }
 
     wireguard_peer_index = WIREGUARDIF_INVALID_INDEX;
+    const bool was_default = netif_default == ctx->netif; // netif_remove() clears it
     wireguardif_shutdown(ctx->netif);
     netif_remove(ctx->netif);
     wireguardif_fini(ctx->netif);
-    netif_set_default(ctx->netif_default);
+    if (was_default) {
+        netif_set_default(ctx->netif_default);
+    }
     ctx->netif = NULL;
 
     err = ESP_OK;
